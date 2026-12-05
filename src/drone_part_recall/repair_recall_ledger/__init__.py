@@ -6,6 +6,7 @@ from drone_part_recall.repair_recall_ledger.contracts import (
     AuditExportManifest,
     ConservationCheckReport,
     RecallAuditRecord,
+    ReplayAuditContext,
 )
 from drone_part_recall.repair_recall_ledger.service import RepairRecallLedgerService
 
@@ -13,5 +14,6 @@ __all__ = [
     "AuditExportManifest",
     "ConservationCheckReport",
     "RecallAuditRecord",
+    "ReplayAuditContext",
     "RepairRecallLedgerService",
 ]

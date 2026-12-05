@@ -93,8 +93,10 @@ class RecallAuditRepository:
                     audit_id, query_id, pilot_id, airframe_model, firmware_version,
                     airspace_zone, policy_key, policy_version, config_digest,
                     merged_count, approved_count, blocked_count, debiased_count,
-                    conservation_ok, payload_json, recorded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    conservation_ok, payload_json, recorded_at, query_text, query_time,
+                    replay_mode, replay_of_policy_version, replay_of_audit_id,
+                    historical_audit_id, replayed_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.audit_id,
@@ -113,6 +115,13 @@ class RecallAuditRepository:
                     1 if record.conservation.conservation_ok else 0,
                     payload_json,
                     record.recorded_at,
+                    record.query_text,
+                    record.query_time,
+                    record.replay_mode,
+                    record.replay_of_policy_version,
+                    record.replay_of_audit_id,
+                    record.historical_audit_id,
+                    record.replayed_by,
                 ),
             )
             for ticket in record.blocked_tickets:
@@ -142,6 +151,30 @@ class RecallAuditRepository:
                 "SELECT payload_json FROM recall_audit_ledger WHERE audit_id = ?",
                 (audit_id,),
             ).fetchone()
+            return None if row is None else json.loads(str(row["payload_json"]))
+
+    def find_latest_live_audit(
+        self,
+        query_id: str,
+        policy_version: int | None = None,
+        exclude_audit_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Locate the most recent non-replay audit for a query, optionally pinned to a version."""
+        clauses = ["query_id = ?", "replay_mode = 'live'"]
+        params: list[Any] = [query_id]
+        if policy_version is not None:
+            clauses.append("policy_version = ?")
+            params.append(int(policy_version))
+        if exclude_audit_id is not None:
+            clauses.append("audit_id <> ?")
+            params.append(exclude_audit_id)
+        sql = (
+            "SELECT payload_json FROM recall_audit_ledger WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY recorded_at DESC, audit_id DESC LIMIT 1"
+        )
+        with self._db.read_connection() as conn:
+            row = conn.execute(sql, tuple(params)).fetchone()
             return None if row is None else json.loads(str(row["payload_json"]))
 
     def list_recent(self, limit: int = 20) -> list[dict[str, Any]]:

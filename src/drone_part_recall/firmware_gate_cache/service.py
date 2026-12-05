@@ -76,6 +76,34 @@ class FirmwareGateCacheService:
         self._notify_listeners(snapshot)
         return snapshot
 
+    def fetch_historical_snapshot(self, version: int) -> FirmwareGateSnapshot:
+        """Read an archived immutable snapshot for dual-version replay without mutating state."""
+        snapshot = self._repo.fetch_historical_snapshot(self._policy_key, int(version))
+        if snapshot is None:
+            raise LookupError(
+                f"Policy '{self._policy_key}' has no archived version {version}"
+            )
+        return snapshot
+
+    def rollback_to_version(
+        self,
+        target_version: int,
+        expected_version: int,
+        updated_by: str,
+        change_note: str,
+    ) -> FirmwareGateSnapshot:
+        """Commit a rollback as a new version and immediately invalidate downstream caches."""
+        snapshot = self._repo.commit_rollback(
+            policy_key=self._policy_key,
+            target_version=int(target_version),
+            expected_version=int(expected_version),
+            updated_by=updated_by,
+            change_note=change_note,
+        )
+        self._cached_snapshot = snapshot
+        self._notify_listeners(snapshot)
+        return snapshot
+
     def is_digest_fresh(self, policy_version: int, config_digest: str) -> bool:
         """Verify whether a downstream cache entry matches current WAL version & digest."""
         active = self.get_active_snapshot(refresh=True)

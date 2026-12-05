@@ -18,16 +18,21 @@ from drone_part_recall.firmware_gate_cache import (
     FirmwareGateUpdateRequest,
     FirmwareGateVersionConflictError,
 )
+from drone_part_recall.replay import DualVersionReplayService
 
 
 ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness, WAL mode, and active policy version"},
     {"method": "GET", "path": "/routes", "summary": "List registered JSON API routes"},
     {"method": "GET", "path": "/api/v1/firmware-gate", "summary": "Read active M6 firmware gate snapshot and history"},
+    {"method": "GET", "path": "/api/v1/firmware-gate/history/{version}", "summary": "Read one archived immutable M6 snapshot"},
     {"method": "POST", "path": "/api/v1/firmware-gate/update", "summary": "Apply M6 CAS update and invalidate M3 cache"},
+    {"method": "POST", "path": "/api/v1/firmware-gate/revoke-airspace-rule", "summary": "Retire airspace rules via M6 CAS update"},
+    {"method": "POST", "path": "/api/v1/firmware-gate/rollback", "summary": "Restore an archived policy version as a new version"},
     {"method": "POST", "path": "/api/v1/bm25/search", "summary": "Run M1 BM25 lexical recall with stable softmax"},
     {"method": "POST", "path": "/api/v1/compat/search", "summary": "Run M2 Welford compatibility vector search"},
     {"method": "POST", "path": "/api/v1/recall/pipeline", "summary": "Run full M1+M2+M6->M3->M4->M5->M7 pipeline"},
+    {"method": "POST", "path": "/api/v1/recall/replay", "summary": "Dual-version historical vs current replay with diffs"},
     {"method": "GET", "path": "/api/v1/ledger/audits", "summary": "List persisted M7 recall audit records"},
     {"method": "GET", "path": "/api/v1/ledger/tickets", "summary": "List persisted M7 blocked-mod tickets"},
 )
@@ -113,6 +118,21 @@ class DroneRecallRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if path.startswith("/api/v1/firmware-gate/history/"):
+                raw_version = path.rsplit("/", 1)[-1]
+                try:
+                    version = int(raw_version)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_version", "version": raw_version})
+                    return
+                try:
+                    snap = orch.firmware_gate.fetch_historical_snapshot(version)
+                except LookupError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "version_not_found", "detail": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {"snapshot": snap.to_dict()})
+                return
+
             if path == "/api/v1/ledger/audits":
                 limit = int((query_params.get("limit") or ["20"])[0])
                 self._send_json(
@@ -194,6 +214,7 @@ class DroneRecallRequestHandler(BaseHTTPRequestHandler):
                     firmware_rule_overrides=dict(body.get("firmware_rule_overrides") or {}),
                     add_airspace_rules=tuple(body.get("add_airspace_rules") or ()),
                     channel_weight_overrides=dict(body.get("channel_weight_overrides") or {}),
+                    revoke_airspace_rule_ids=tuple(body.get("revoke_airspace_rule_ids") or ()),
                 )
                 try:
                     updated = orch.firmware_gate.update_gate(req)
@@ -208,10 +229,92 @@ class DroneRecallRequestHandler(BaseHTTPRequestHandler):
                         },
                     )
                     return
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "unknown_reference", "detail": str(exc)})
+                    return
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "snapshot": updated.to_dict(),
+                        "merger_cache_size": orch.merger_service.cache_size,
+                        "merger_total_evictions": orch.merger_service.total_evictions,
+                    },
+                )
+                return
+
+            if path == "/api/v1/firmware-gate/revoke-airspace-rule":
+                rule_ids = tuple(body.get("revoke_airspace_rule_ids") or body.get("rule_ids") or ())
+                if not rule_ids:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing_revoke_airspace_rule_ids"})
+                    return
+                if "expected_version" not in body:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing_expected_version"})
+                    return
+                req = FirmwareGateUpdateRequest(
+                    policy_key=str(body.get("policy_key") or orch.firmware_gate.policy_key),
+                    expected_version=int(body["expected_version"]),
+                    updated_by=str(body.get("updated_by", "http-safety-ops")),
+                    change_note=str(body.get("change_note", "HTTP airspace rule revocation")),
+                    revoke_airspace_rule_ids=rule_ids,
+                )
+                try:
+                    updated = orch.firmware_gate.update_gate(req)
+                except FirmwareGateVersionConflictError as exc:
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {
+                            "error": "version_conflict",
+                            "message": str(exc),
+                            "expected_version": exc.expected_version,
+                            "actual_version": exc.actual_version,
+                        },
+                    )
+                    return
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "unknown_rule_id", "detail": str(exc)})
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "snapshot": updated.to_dict(),
+                        "merger_cache_size": orch.merger_service.cache_size,
+                        "merger_total_evictions": orch.merger_service.total_evictions,
+                    },
+                )
+                return
+
+            if path == "/api/v1/firmware-gate/rollback":
+                if "expected_version" not in body or "target_version" not in body:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "missing_expected_version_or_target_version"},
+                    )
+                    return
+                try:
+                    rolled = orch.firmware_gate.rollback_to_version(
+                        target_version=int(body["target_version"]),
+                        expected_version=int(body["expected_version"]),
+                        updated_by=str(body.get("updated_by", "http-safety-ops")),
+                        change_note=str(body.get("change_note", "HTTP policy rollback")),
+                    )
+                except FirmwareGateVersionConflictError as exc:
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {
+                            "error": "version_conflict",
+                            "message": str(exc),
+                            "expected_version": exc.expected_version,
+                            "actual_version": exc.actual_version,
+                        },
+                    )
+                    return
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "rollback_target_not_found", "detail": str(exc)})
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "snapshot": rolled.to_dict(),
                         "merger_cache_size": orch.merger_service.cache_size,
                         "merger_total_evictions": orch.merger_service.total_evictions,
                     },
@@ -223,6 +326,21 @@ class DroneRecallRequestHandler(BaseHTTPRequestHandler):
                 exp_dir = self.server.export_dir if should_export else None
                 result = orch.execute_recall_payload(body, export_dir=exp_dir)
                 self._send_json(HTTPStatus.OK, result)
+                return
+
+            if path == "/api/v1/recall/replay":
+                should_export = bool(body.get("export_report", False))
+                exp_dir = self.server.export_dir if should_export else None
+                raw_hist = body.get("historical_version")
+                historical_version = None if raw_hist is None else int(raw_hist)
+                result = DualVersionReplayService(orch).replay(
+                    payload=body,
+                    historical_version=historical_version,
+                    replay_by=str(body.get("replay_by", "http-replay-operator")),
+                    export_dir=exp_dir,
+                    verify_against_original=not bool(body.get("skip_verification", False)),
+                )
+                self._send_json(HTTPStatus.OK, result.to_dict())
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "route_not_found", "path": path})

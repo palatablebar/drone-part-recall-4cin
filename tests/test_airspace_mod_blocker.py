@@ -218,6 +218,51 @@ class TestAirspaceModBlocker(unittest.TestCase):
         self.assertEqual(dec.action, "ALLOW")
         self.assertEqual(dec.winning_rule_id, "R-HIGH-ALLOW")
 
+    def test_revoked_deny_rule_no_longer_blocks_and_is_reported(self) -> None:
+        """A policy snapshot that carries revoked_at must stop enforcing that rule immediately."""
+        base = AirspaceRuleRecord(
+            "RULE-REVOKED-DENY", 90, "DENY", "*", ("T50",), ("overload_tank",),
+            "2026-01-01T00:00:00Z", None, "National overload ban",
+        )
+        revoked = AirspaceRuleRecord(
+            "RULE-REVOKED-DENY", 90, "DENY", "*", ("T50",), ("overload_tank",),
+            "2026-01-01T00:00:00Z", None, "National overload ban",
+            revoked_at="2026-05-01T00:00:00Z", revoked_by="safety-ops",
+        )
+        allow = AirspaceRuleRecord(
+            "RULE-OEM-ALLOW", 10, "ALLOW", "*", ("*",), ("oem_standard",),
+            "2025-01-01T00:00:00Z", None, "OEM standard part",
+        )
+        dec_active = arbitrate_airspace_rules((base, allow), "T50", "ZONE-A", ("overload_tank",), "2026-06-15T00:00:00Z")
+        dec_revoked = arbitrate_airspace_rules((revoked, allow), "T50", "ZONE-A", ("overload_tank",), "2026-06-15T00:00:00Z")
+        self.assertEqual(dec_active.action, "DENY")
+        self.assertEqual(dec_revoked.action, "ALLOW")
+        self.assertEqual(dec_revoked.winning_rule_id, "DEFAULT-ALLOW")
+        self.assertIn("RULE-REVOKED-DENY", dec_revoked.revoked_rule_ids)
+        self.assertEqual(dec_revoked.matched_rule_ids, ())
+
+    def test_revocation_of_allow_rule_cannot_override_a_deny(self) -> None:
+        """Revoking an equal-priority ALLOW must leave a previously-shadowed DENY in force."""
+        allow = AirspaceRuleRecord(
+            "RULE-PROV-ALLOW", 90, "ALLOW", "HEILONGJIANG-NORTH", ("T50",), ("overload_tank",),
+            "2026-04-01T00:00:00Z", "2026-10-01T00:00:00Z", "Provincial allowance",
+            revoked_at="2026-05-01T00:00:00Z",
+        )
+        deny = AirspaceRuleRecord(
+            "RULE-CAAC-DENY", 90, "DENY", "*", ("T50",), ("overload_tank",),
+            "2026-01-01T00:00:00Z", None, "National ban",
+        )
+        dec = arbitrate_airspace_rules((allow, deny), "T50", "HEILONGJIANG-NORTH", ("overload_tank",), "2026-06-15T00:00:00Z")
+        self.assertEqual(dec.action, "DENY")
+        self.assertEqual(dec.winning_rule_id, "RULE-CAAC-DENY")
+        self.assertIn("RULE-PROV-ALLOW", dec.revoked_rule_ids)
+
+    def test_rule_with_only_a_past_until_is_expired_not_revoked(self) -> None:
+        rf_rule = _build_rules()[2]
+        self.assertTrue(is_rule_active_at(rf_rule, "2026-10-31T23:59:59Z"))
+        self.assertFalse(is_rule_active_at(rf_rule, "2026-11-01T00:00:00Z"))
+        self.assertFalse(rf_rule.revoked_at is not None)
+
 
 if __name__ == "__main__":
     unittest.main()

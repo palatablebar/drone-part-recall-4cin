@@ -56,6 +56,10 @@ class AirspaceRuleRecord:
     effective_from: str
     effective_until: str | None
     reason: str
+    revoked_at: str | None = None
+    revoked_by: str = ""
+    revocation_note: str = ""
+    superseded_by: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +72,10 @@ class AirspaceRuleRecord:
             "effective_from": self.effective_from,
             "effective_until": self.effective_until,
             "reason": self.reason,
+            "revoked_at": self.revoked_at,
+            "revoked_by": self.revoked_by,
+            "revocation_note": self.revocation_note,
+            "superseded_by": self.superseded_by,
         }
 
     @classmethod
@@ -84,6 +92,14 @@ class AirspaceRuleRecord:
                 None if raw.get("effective_until") in (None, "") else str(raw["effective_until"]).strip()
             ),
             reason=str(raw.get("reason", "")).strip(),
+            revoked_at=(
+                None if raw.get("revoked_at") in (None, "") else str(raw["revoked_at"]).strip()
+            ),
+            revoked_by=str(raw.get("revoked_by", "")).strip(),
+            revocation_note=str(raw.get("revocation_note", "")).strip(),
+            superseded_by=(
+                None if raw.get("superseded_by") in (None, "") else str(raw["superseded_by"]).strip()
+            ),
         )
 
 
@@ -128,3 +144,4 @@ class FirmwareGateUpdateRequest:
     firmware_rule_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     add_airspace_rules: tuple[dict[str, Any], ...] = ()
     channel_weight_overrides: dict[str, float] = field(default_factory=dict)
+    revoke_airspace_rule_ids: tuple[str, ...] = ()

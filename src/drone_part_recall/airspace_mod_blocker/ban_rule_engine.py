@@ -25,9 +25,23 @@ ACTION_PRECEDENCE: dict[str, int] = {
 }
 
 
+def is_rule_revoked(rule: AirspaceRuleRecord, query_time: datetime | str | None = None) -> bool:
+    """A revoked rule is permanently absent from the snapshot that carries the revocation.
+
+    Revocation is an administrative act on the policy, not an operational time window: an
+    archived snapshot from *before* the revocation lacks ``revoked_at`` and therefore still
+    replays the rule, while any snapshot taken after the revocation excludes it entirely,
+    independent of the query's own ``query_time``. This keeps "revoke now -> re-judge now"
+    true without breaking historical reproducibility.
+    """
+    return rule.revoked_at is not None
+
+
 def is_rule_active_at(rule: AirspaceRuleRecord, query_time: datetime | str) -> bool:
     """Enforce half-open effective window [effective_from, effective_until) in UTC."""
     query_utc = ensure_utc_datetime(query_time)
+    if is_rule_revoked(rule, query_utc):
+        return False
     start_utc = ensure_utc_datetime(rule.effective_from)
     if query_utc < start_utc:
         return False
@@ -80,6 +94,7 @@ def arbitrate_airspace_rules(
     query_utc = ensure_utc_datetime(query_time)
     active_matches: list[tuple[tuple[int, int, int, str], AirspaceRuleRecord]] = []
     expired_or_future: list[str] = []
+    revoked: list[str] = []
 
     for rule in rules:
         scoped, specificity = _rule_matches_scope(
@@ -89,6 +104,9 @@ def arbitrate_airspace_rules(
             mod_tags=mod_tags,
         )
         if not scoped:
+            continue
+        if is_rule_revoked(rule, query_utc):
+            revoked.append(rule.rule_id)
             continue
         if not is_rule_active_at(rule, query_utc):
             expired_or_future.append(rule.rule_id)
@@ -105,6 +123,7 @@ def arbitrate_airspace_rules(
             reason="No active airspace restriction matched this spare part",
             matched_rule_ids=(),
             expired_rule_ids=tuple(sorted(expired_or_future)),
+            revoked_rule_ids=tuple(sorted(revoked)),
         )
 
     active_matches.sort(key=lambda item: item[0])
@@ -116,6 +135,7 @@ def arbitrate_airspace_rules(
         reason=winner.reason,
         matched_rule_ids=tuple(r.rule_id for _, r in active_matches),
         expired_rule_ids=tuple(sorted(expired_or_future)),
+        revoked_rule_ids=tuple(sorted(revoked)),
     )
 
 

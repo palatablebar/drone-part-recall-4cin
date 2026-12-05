@@ -21,6 +21,7 @@
 | `pilot_click_debias` | 飞手历史首屏曝光位置偏置 IPS 逆倾向加权纠偏与 SNIPS 效用估计 | 模块门面 `service.py` | `src/drone_part_recall/pilot_click_debias/contracts.py`, `src/drone_part_recall/pilot_click_debias/ips_estimator.py`, `src/drone_part_recall/pilot_click_debias/service.py` | `tests/test_pilot_click_debias.py` |
 | `firmware_gate_cache` | SQLite WAL 固件适配与禁售改件清单乐观锁升版及配置摘要缓存失效 | 模块门面 `service.py` | `src/drone_part_recall/firmware_gate_cache/contracts.py`, `src/drone_part_recall/firmware_gate_cache/gate_repository.py`, `src/drone_part_recall/firmware_gate_cache/service.py` | `tests/test_firmware_gate_cache.py` |
 | `repair_recall_ledger` | 召回与禁改件拦截审计台账持久化、原子 JSON 报告导出与守恒核验 | 模块门面 `service.py` | `src/drone_part_recall/repair_recall_ledger/contracts.py`, `src/drone_part_recall/repair_recall_ledger/audit_exporter.py`, `src/drone_part_recall/repair_recall_ledger/service.py` | `tests/test_repair_recall_ledger.py` |
+| `replay` | 历史归档版 vs 现行版双版回放、排位/拦截差异、回放审计归属 | 模块门面 `service.py` | `src/drone_part_recall/replay/contracts.py`, `src/drone_part_recall/replay/service.py` | `tests/test_replay_dual_version.py` |
 
 ## 3. 边界条件与可靠性设计
 
@@ -36,6 +37,8 @@
 | 空集与零正样本安全评测 | 异构召回通道量纲悬殊破坏融合排序（尺度敏感） | 对各通道独立计算并列感知中点经验分位数与 RRF 倒数秩分数，对任意正仿射变换 `alpha * s + beta (alpha > 0)` 保持融合分数与排序严格不变 | `src/drone_part_recall/part_channel_merger/rank_calibrator.py:19` | `tests/test_part_channel_merger.py::TestPartChannelMerger::test_positive_affine_rescaling_preserves_exact_fused_ranking` |
 | 多路异构分数融合与位置纠偏 | 单通道或全通道无命中空集导致 `ValueError`/`ZeroDivisionError` | 显式处理单通道空集（降级 `single_channel_fallback`）与全空召回集（返回 `empty_recall` 与空列表），并剔除非有限分数 | `src/drone_part_recall/part_channel_merger/rank_calibrator.py:70` | `tests/test_part_channel_merger.py::TestPartChannelMerger::test_both_channels_empty_degrades_safely_without_exception` |
 | 版本与参数变更缓存自动失效 | 固件策略与禁售改件清单升级后旧版召回缓存未失效 | 以规范化 SHA-256 `config_digest` 与 `policy_version` 共同构成缓存键，并在 M6 升版回调中立即驱逐 M3 旧版缓存条目 | `src/drone_part_recall/part_channel_merger/service.py:41` | `tests/test_part_channel_merger.py::TestPartChannelMerger::test_policy_digest_bump_invalidates_stale_merged_cache` |
+| 空域规则撤销与回退 | 空域规则只增不撤、过期禁令难停用；回退旧版后缓存须同步失效、检索单立即改判 | 撤销以 `revoked_at/revoked_by/superseded_by` 写入策略快照并永久退出裁决；回退复用归档 payload 提交为新版本，`update_gate/rollback_to_version` 均同步触发 M3 驱逐 | `src/drone_part_recall/firmware_gate_cache/gate_repository.py`, `src/drone_part_recall/firmware_gate_cache/service.py` | `tests/test_firmware_gate_revocation.py` |
+| 双版回放与审计归属 | 完整旧版快照可复现召回但归档/核验成本高，差量重放省却可能错算规则冲突；回放不得污染现行缓存或覆盖旧审计 | 历史执行读取 `firmware_gate_history` 归档快照、`use_cache=False` 完全旁路 M3；每次回放新生成 `audit_id` 并保留原查询文本/时点与 `replay_of_*` 归属，排位/拦截差异结构化输出 | `src/drone_part_recall/replay/service.py`, `src/drone_part_recall/repair_recall_ledger/service.py` | `tests/test_replay_dual_version.py` |
 
 ## 4. 核心不变式与一致性约束
 

@@ -13,6 +13,7 @@
 | `pilot_click_debias` | 飞手历史首屏曝光位置偏置 IPS 逆倾向加权纠偏与 SNIPS 效用估计 | `src/drone_part_recall/pilot_click_debias/contracts.py` `src/drone_part_recall/pilot_click_debias/ips_estimator.py` `src/drone_part_recall/pilot_click_debias/service.py` | `tests/test_pilot_click_debias.py` |
 | `firmware_gate_cache` | SQLite WAL 固件适配与禁售改件清单乐观锁升版及配置摘要缓存失效 | `src/drone_part_recall/firmware_gate_cache/contracts.py` `src/drone_part_recall/firmware_gate_cache/gate_repository.py` `src/drone_part_recall/firmware_gate_cache/service.py` | `tests/test_firmware_gate_cache.py` |
 | `repair_recall_ledger` | 召回与禁改件拦截审计台账持久化、原子 JSON 报告导出与守恒核验 | `src/drone_part_recall/repair_recall_ledger/contracts.py` `src/drone_part_recall/repair_recall_ledger/audit_exporter.py` `src/drone_part_recall/repair_recall_ledger/service.py` | `tests/test_repair_recall_ledger.py` |
+| `replay` | 历史归档版 vs 现行版双版回放、排位/拦截差异计算、回放审计归属 | `src/drone_part_recall/replay/contracts.py` `src/drone_part_recall/replay/service.py` | `tests/test_replay_dual_version.py` |
 
 ## 关键工程约束与不变量
 
@@ -26,3 +27,7 @@
 | INV-06 | 异构召回通道量纲悬殊破坏融合排序（尺度敏感） | `src/drone_part_recall/part_channel_merger/rank_calibrator.py:19` | `tests/test_part_channel_merger.py::TestPartChannelMerger::test_positive_affine_rescaling_preserves_exact_fused_ranking` |
 | INV-07 | 单通道或全通道无命中空集导致 `ValueError`/`ZeroDivisionError` | `src/drone_part_recall/part_channel_merger/rank_calibrator.py:70` | `tests/test_part_channel_merger.py::TestPartChannelMerger::test_both_channels_empty_degrades_safely_without_exception` |
 | INV-08 | 固件策略与禁售改件清单升级后旧版召回缓存未失效 | `src/drone_part_recall/part_channel_merger/service.py:41` | `tests/test_part_channel_merger.py::TestPartChannelMerger::test_policy_digest_bump_invalidates_stale_merged_cache` |
+| INV-09 | 空域规则只增不撤、过期禁令难以停用 | `src/drone_part_recall/firmware_gate_cache/gate_repository.py`（`revoke_airspace_rule_ids` 写入 `revoked_at/revoked_by`）＋ `ban_rule_engine.py`（`is_rule_revoked` 永久退出裁决） | `tests/test_firmware_gate_revocation.py::TestFirmwareGateRevocation`、`tests/test_airspace_mod_blocker.py::TestAirspaceModBlocker::test_revoked_deny_rule_no_longer_blocks_and_is_reported` |
+| INV-10 | 回退旧版后缓存必须同步失效、检索单立即改判 | `src/drone_part_recall/firmware_gate_cache/service.py`（`rollback_to_version` 以新版本提交并触发监听器驱逐 M3） | `tests/test_firmware_gate_revocation.py::TestFirmwareGateRollback::test_rollback_restores_payload_as_new_version_and_invalidates_cache` |
+| INV-11 | 历史重放污染现行缓存或覆盖旧审计归属 | `src/drone_part_recall/replay/service.py`（历史执行 `use_cache=False`，M3 完全旁路）＋ `repair_recall_ledger/service.py`（回放每次新 `audit_id`、保留原查询文本/时点） | `tests/test_replay_dual_version.py::TestDualVersionReplay`、`tests/test_repair_recall_ledger.py::TestRepairRecallLedger::test_repeated_replays_append_new_entries_and_never_overwrite_ownership` |
+| INV-12 | 双版回放须给出排位与拦截差异 | `src/drone_part_recall/replay/service.py`（`diff_rankings` / `diff_tickets`） | `tests/test_replay_dual_version.py::TestDiffPrimitives`、`tests/test_replay_dual_version.py::TestDualVersionReplay::test_replay_reflects_revoked_airspace_rule_in_both_diff_channels` |

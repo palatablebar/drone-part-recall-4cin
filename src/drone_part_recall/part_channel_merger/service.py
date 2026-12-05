@@ -108,7 +108,7 @@ class PartChannelMergerService:
     ) -> MergedRecallResult:
         """Merge generic channel candidate lists with policy-version cache isolation."""
         evicted = 0
-        if (
+        if use_cache and (
             self._last_policy_version is not None
             and (
                 self._last_policy_version != policy_snapshot.version
@@ -116,9 +116,11 @@ class PartChannelMergerService:
             )
         ):
             evicted = self.invalidate_for_policy(policy_snapshot)
-        else:
+        elif use_cache:
             self._last_policy_version = policy_snapshot.version
             self._last_config_digest = policy_snapshot.config_digest
+        # A cache-disabled call (e.g. historical replay) performs zero cache maintenance so
+        # that replaying an archived policy version can neither evict nor repopulate live entries.
 
         fingerprint = self._compute_query_fingerprint(query_id, channels, top_k)
         cache_key = (fingerprint, policy_snapshot.version, policy_snapshot.config_digest)

@@ -31,6 +31,34 @@ class ConservationCheckReport:
 
 
 @dataclass(frozen=True)
+class ReplayAuditContext:
+    """Attribution metadata for a dual-version replay audit entry.
+
+    Replays never inherit or overwrite a prior audit's identity: they carry the original
+    query text/time verbatim while pointing back at the policy version and audit they replay.
+    """
+
+    replay_mode: str = "replay"
+    replay_of_policy_version: int | None = None
+    replay_of_audit_id: str | None = None
+    historical_audit_id: str | None = None
+    replayed_by: str = ""
+    query_text: str = ""
+    query_time: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "replay_mode": self.replay_mode,
+            "replay_of_policy_version": self.replay_of_policy_version,
+            "replay_of_audit_id": self.replay_of_audit_id,
+            "historical_audit_id": self.historical_audit_id,
+            "replayed_by": self.replayed_by,
+            "query_text": self.query_text,
+            "query_time": self.query_time,
+        }
+
+
+@dataclass(frozen=True)
 class RecallAuditRecord:
     audit_id: str
     query_id: str
@@ -45,6 +73,13 @@ class RecallAuditRecord:
     debiased_parts: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     blocked_tickets: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     recorded_at: str = ""
+    query_text: str = ""
+    query_time: str = ""
+    replay_mode: str = "live"
+    replay_of_policy_version: int | None = None
+    replay_of_audit_id: str | None = None
+    historical_audit_id: str | None = None
+    replayed_by: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -61,6 +96,13 @@ class RecallAuditRecord:
             "debiased_parts": list(self.debiased_parts),
             "blocked_tickets": list(self.blocked_tickets),
             "recorded_at": self.recorded_at,
+            "query_text": self.query_text,
+            "query_time": self.query_time,
+            "replay_mode": self.replay_mode,
+            "replay_of_policy_version": self.replay_of_policy_version,
+            "replay_of_audit_id": self.replay_of_audit_id,
+            "historical_audit_id": self.historical_audit_id,
+            "replayed_by": self.replayed_by,
         }
 
 

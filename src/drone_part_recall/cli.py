@@ -42,6 +42,7 @@ from drone_part_recall.pilot_click_debias import (
     PilotClickExposureLog,
 )
 from drone_part_recall.repair_recall_ledger import RepairRecallLedgerService
+from drone_part_recall.replay import DualVersionReplayService
 
 
 def resolve_project_root() -> Path:
@@ -188,6 +189,28 @@ class DroneRecallOrchestrator:
                 click_logs_raw=list(payload.get("click_logs") or ()),
             )
 
+        snapshot: FirmwareGateSnapshot = self.firmware_gate.get_active_snapshot(refresh=True)
+        return self.run_pipeline_on_snapshot(
+            payload=payload,
+            snapshot=snapshot,
+            export_dir=export_dir,
+            use_cache=True,
+        )
+
+    def run_pipeline_on_snapshot(
+        self,
+        payload: Mapping[str, Any],
+        snapshot: FirmwareGateSnapshot,
+        export_dir: str | Path | None = None,
+        use_cache: bool = True,
+        replay: Any = None,
+    ) -> dict[str, Any]:
+        """Execute the M1..M7 pipeline against an explicit policy snapshot.
+
+        Passing an archived snapshot here is what powers historical replay: M4/M5/M7 read the
+        supplied gate version and digest, while the live M3 cache is bypassed (``use_cache``
+        false) so replaying an old version can never repopulate or evict current-version cache.
+        """
         q = payload.get("pilot_query") or payload
         query_id = str(q.get("query_id", "QRY-ADHOC-001"))
         pilot_id = str(q.get("pilot_id", "PILOT-ANON"))
@@ -198,8 +221,6 @@ class DroneRecallOrchestrator:
         target_specs = dict(q.get("target_specs") or {"rated_voltage_v": 52.0})
         airspace_zone = str(payload.get("airspace_zone", q.get("airspace_zone", "HEILONGJIANG-NORTH")))
         query_time = str(payload.get("query_time", q.get("query_time", "2026-06-15T06:30:00Z")))
-
-        snapshot: FirmwareGateSnapshot = self.firmware_gate.get_active_snapshot(refresh=True)
 
         bm25_res = self.bm25_service.search(
             AirframeTermQuery(
@@ -223,7 +244,7 @@ class DroneRecallOrchestrator:
             compat_result=compat_res,
             policy_snapshot=snapshot,
             top_k=top_k,
-            use_cache=True,
+            use_cache=use_cache,
         )
         block_res = self.blocker_service.filter_merged_candidates(
             merged=merged_res,
@@ -251,6 +272,7 @@ class DroneRecallOrchestrator:
             debiased_result=debiased_res,
             policy_snapshot=snapshot,
             strict_conservation=True,
+            replay=replay,
         )
 
         export_manifest = None
@@ -260,13 +282,22 @@ class DroneRecallOrchestrator:
                 export_dir=export_dir,
             ).to_dict()
 
-        return {
+        output: dict[str, Any] = {
             "scenario": str(payload.get("scenario", "custom_repair_recall")),
             "policy_snapshot": {
                 "policy_key": snapshot.policy_key,
                 "version": snapshot.version,
                 "config_digest": snapshot.config_digest,
                 "journal_mode": self.database.journal_mode(),
+            },
+            "query": {
+                "query_id": query_id,
+                "pilot_id": pilot_id,
+                "query_text": query_text,
+                "query_time": query_time,
+                "airframe_model": airframe_model,
+                "firmware_version": firmware_version,
+                "airspace_zone": airspace_zone,
             },
             "bm25_channel": bm25_res.to_dict(),
             "compat_channel": compat_res.to_dict(),
@@ -276,6 +307,9 @@ class DroneRecallOrchestrator:
             "audit_record": audit_record.to_dict(),
             "export_manifest": export_manifest,
         }
+        if replay is not None:
+            output["replay"] = replay.to_dict()
+        return output
 
 
 def _run_scenario_file(
@@ -347,6 +381,34 @@ def build_parser() -> argparse.ArgumentParser:
 
     aud_p = subparsers.add_parser("audits", help="Inspect persisted recall audit records and tickets")
     aud_p.add_argument("--limit", type=int, default=20)
+
+    rev_p = subparsers.add_parser(
+        "revoke-airspace-rule",
+        help="Retire a specific airspace rule via SQLite WAL optimistic lock (audit-preserving)",
+    )
+    rev_p.add_argument("--expected-version", type=int, required=True)
+    rev_p.add_argument("--rule-id", action="append", required=True, help="Airspace rule id to revoke")
+    rev_p.add_argument("--updated-by", type=str, default="cli-safety-ops")
+    rev_p.add_argument("--note", type=str, default="CLI airspace rule revocation")
+
+    rb_p = subparsers.add_parser(
+        "rollback-policy",
+        help="Restore an archived policy version as a new version and invalidate caches",
+    )
+    rb_p.add_argument("--expected-version", type=int, required=True)
+    rb_p.add_argument("--target-version", type=int, required=True)
+    rb_p.add_argument("--updated-by", type=str, default="cli-safety-ops")
+    rb_p.add_argument("--note", type=str, default="CLI policy rollback")
+
+    rep_p = subparsers.add_parser(
+        "replay",
+        help="Replay one query under an archived version and the live version, diffing outcomes",
+    )
+    rep_p.add_argument("--input", type=Path, default=None, help="Path to recall payload JSON (default: demo)")
+    rep_p.add_argument("--historical-version", type=int, default=None)
+    rep_p.add_argument("--replay-by", type=str, default="cli-replay-operator")
+    rep_p.add_argument("--export-dir", type=Path, default=None)
+    rep_p.add_argument("--no-verify", action="store_true", help="Skip fingerprint check against original audit")
     return parser
 
 
@@ -433,6 +495,70 @@ def main(argv: list[str] | None = None) -> int:
             "blocked_tickets": orch.ledger_service.list_blocked_tickets(limit=args.limit),
         }
         print(json.dumps(output, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "revoke-airspace-rule":
+        if args.db_path is None:
+            print(json.dumps({"error": "--db-path is required for revoke-airspace-rule"}), file=sys.stderr)
+            return 2
+        orch = DroneRecallOrchestrator.from_paths(
+            db_path=args.db_path,
+            policy_path=args.policy_path,
+        )
+        req = FirmwareGateUpdateRequest(
+            policy_key=orch.firmware_gate.policy_key,
+            expected_version=args.expected_version,
+            updated_by=args.updated_by,
+            change_note=args.note,
+            revoke_airspace_rule_ids=tuple(args.rule_id),
+        )
+        try:
+            snap = orch.firmware_gate.update_gate(req)
+        except (FirmwareGateVersionConflictError, KeyError) as exc:
+            print(json.dumps({"error": "update_failed", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        print(json.dumps(snap.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "rollback-policy":
+        if args.db_path is None:
+            print(json.dumps({"error": "--db-path is required for rollback-policy"}), file=sys.stderr)
+            return 2
+        orch = DroneRecallOrchestrator.from_paths(
+            db_path=args.db_path,
+            policy_path=args.policy_path,
+        )
+        try:
+            snap = orch.firmware_gate.rollback_to_version(
+                target_version=args.target_version,
+                expected_version=args.expected_version,
+                updated_by=args.updated_by,
+                change_note=args.note,
+            )
+        except (FirmwareGateVersionConflictError, KeyError) as exc:
+            print(json.dumps({"error": "rollback_failed", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 1
+        print(json.dumps(snap.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "replay":
+        scenario_path = args.input or (root / "sample_data" / "ag_drone_parts_catalog.json")
+        payload = json.loads(scenario_path.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory(prefix="drone_replay_cli_") as tmp_dir:
+            tmp_db = Path(tmp_dir) / "replay.db" if args.db_path is None else args.db_path
+            orch = DroneRecallOrchestrator.from_paths(
+                db_path=tmp_db,
+                policy_path=args.policy_path,
+                export_dir=args.export_dir,
+            )
+            result = DualVersionReplayService(orch).replay(
+                payload=payload,
+                historical_version=args.historical_version,
+                replay_by=args.replay_by,
+                export_dir=args.export_dir,
+                verify_against_original=not args.no_verify,
+            )
+        print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
         return 0
 
     return 2

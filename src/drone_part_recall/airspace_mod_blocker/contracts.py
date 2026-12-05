@@ -42,6 +42,7 @@ class AirspaceBlockDecision:
     reason: str
     matched_rule_ids: tuple[str, ...] = ()
     expired_rule_ids: tuple[str, ...] = ()
+    revoked_rule_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +52,7 @@ class AirspaceBlockDecision:
             "reason": self.reason,
             "matched_rule_ids": list(self.matched_rule_ids),
             "expired_rule_ids": list(self.expired_rule_ids),
+            "revoked_rule_ids": list(self.revoked_rule_ids),
         }
 
 

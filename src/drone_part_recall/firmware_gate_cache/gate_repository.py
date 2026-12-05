@@ -56,6 +56,8 @@ def _snapshot_from_row(row: Mapping[str, Any]) -> FirmwareGateSnapshot:
         str(k): float(v)
         for k, v in sorted((payload.get("channel_weights") or {}).items())
     }
+    keys = set(row.keys()) if hasattr(row, "keys") else set()
+    updated_at = str(row["updated_at"]) if "updated_at" in keys else str(row["committed_at"])
     return FirmwareGateSnapshot(
         policy_key=str(row["policy_key"]),
         version=int(row["version"]),
@@ -66,7 +68,7 @@ def _snapshot_from_row(row: Mapping[str, Any]) -> FirmwareGateSnapshot:
         channel_weights=weights,
         updated_by=str(row["updated_by"]),
         change_note=str(row["change_note"]),
-        updated_at=str(row["updated_at"]),
+        updated_at=updated_at,
     )
 
 
@@ -142,6 +144,22 @@ class FirmwareGateRepository:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def fetch_historical_snapshot(
+        self,
+        policy_key: str,
+        version: int,
+    ) -> FirmwareGateSnapshot | None:
+        """Load an immutable archived policy snapshot from firmware_gate_history."""
+        with self._db.read_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM firmware_gate_history
+                WHERE policy_key = ? AND version = ?
+                """,
+                (policy_key, int(version)),
+            ).fetchone()
+            return None if row is None else _snapshot_from_row(row)
+
     def commit_optimistic_update(
         self,
         request: FirmwareGateUpdateRequest,
@@ -187,6 +205,21 @@ class FirmwareGateRepository:
                 for new_rule in request.add_airspace_rules:
                     by_id[str(new_rule["rule_id"])] = dict(new_rule)
                 payload["airspace_ban_rules"] = [by_id[k] for k in sorted(by_id)]
+
+            if request.revoke_airspace_rule_ids:
+                now_utc = utc_now_iso()
+                revoked_ids = {str(rid).strip() for rid in request.revoke_airspace_rule_ids if str(rid).strip()}
+                applied: set[str] = set()
+                for rule in payload.get("airspace_ban_rules") or ():
+                    rid = str(rule.get("rule_id", "")).strip()
+                    if rid in revoked_ids:
+                        rule["revoked_at"] = now_utc
+                        rule["revoked_by"] = request.updated_by
+                        rule["revocation_note"] = request.change_note
+                        applied.add(rid)
+                missing = sorted(revoked_ids - applied)
+                if missing:
+                    raise KeyError(f"Unknown airspace rule ids for revocation: {missing}")
 
             if request.channel_weight_overrides:
                 weights = dict(payload.get("channel_weights") or {})
@@ -256,6 +289,115 @@ class FirmwareGateRepository:
                 (request.policy_key,),
             ).fetchone()
             return _snapshot_from_row(updated_row)
+
+    def commit_rollback(
+        self,
+        policy_key: str,
+        target_version: int,
+        expected_version: int,
+        updated_by: str,
+        change_note: str,
+    ) -> FirmwareGateSnapshot:
+        """Restore a historical policy payload as a new version, retiring rules absent from it.
+
+        Rules active in the current version but missing from the restored version are retained
+        as explicitly revoked records (``superseded_by`` points at the rollback version) so that
+        the full revocation chain remains auditable while the restored policy takes effect.
+        """
+        import copy
+
+        with self._db.write_transaction() as conn:
+            current_row = conn.execute(
+                "SELECT * FROM firmware_gate_policies WHERE policy_key = ?",
+                (policy_key,),
+            ).fetchone()
+            if current_row is None:
+                raise KeyError(f"Unknown firmware gate policy '{policy_key}'")
+            actual_version = int(current_row["version"])
+            if actual_version != expected_version:
+                raise FirmwareGateVersionConflictError(
+                    policy_key=policy_key,
+                    expected_version=expected_version,
+                    actual_version=actual_version,
+                )
+
+            target_row = conn.execute(
+                """
+                SELECT * FROM firmware_gate_history
+                WHERE policy_key = ? AND version = ?
+                """,
+                (policy_key, int(target_version)),
+            ).fetchone()
+            if target_row is None:
+                raise KeyError(
+                    f"Policy '{policy_key}' has no archived version {target_version}"
+                )
+
+            restored_payload = copy.deepcopy(json.loads(str(target_row["policy_json"])))
+            current_payload = json.loads(str(current_row["policy_json"]))
+            next_version = actual_version + 1
+            now = utc_now_iso()
+
+            restored_rule_ids = {
+                str(r.get("rule_id", "")).strip()
+                for r in (restored_payload.get("airspace_ban_rules") or ())
+            }
+            for stale_rule in current_payload.get("airspace_ban_rules") or ():
+                rid = str(stale_rule.get("rule_id", "")).strip()
+                if rid and rid not in restored_rule_ids:
+                    retired = dict(stale_rule)
+                    retired["revoked_at"] = now
+                    retired["revoked_by"] = updated_by
+                    retired["revocation_note"] = (
+                        f"Retired by rollback to v{target_version}: {change_note}"
+                    )
+                    retired["superseded_by"] = f"POLICY-V{next_version}"
+                    restored_payload.setdefault("airspace_ban_rules", []).append(retired)
+
+            normalized_payload = self._normalize_payload(restored_payload)
+            next_digest = compute_policy_digest(policy_key, next_version, normalized_payload)
+            serialized = json.dumps(normalized_payload, sort_keys=True, ensure_ascii=False)
+
+            cursor = conn.execute(
+                """
+                UPDATE firmware_gate_policies
+                SET version = ?, config_digest = ?, policy_json = ?,
+                    updated_by = ?, change_note = ?, updated_at = ?
+                WHERE policy_key = ? AND version = ?
+                """,
+                (
+                    next_version,
+                    next_digest,
+                    serialized,
+                    updated_by,
+                    change_note,
+                    now,
+                    policy_key,
+                    expected_version,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise FirmwareGateVersionConflictError(
+                    policy_key=policy_key,
+                    expected_version=expected_version,
+                    actual_version=actual_version,
+                )
+
+            conn.execute(
+                """
+                INSERT INTO firmware_gate_history (
+                    policy_key, version, config_digest, policy_json,
+                    updated_by, change_note, committed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (policy_key, next_version, next_digest, serialized, updated_by, change_note, now),
+            )
+            return _snapshot_from_row(
+                conn.execute(
+                    "SELECT * FROM firmware_gate_policies WHERE policy_key = ?",
+                    (policy_key,),
+                ).fetchone()
+            )
 
     @staticmethod
     def _normalize_payload(raw: Mapping[str, Any]) -> dict[str, Any]:

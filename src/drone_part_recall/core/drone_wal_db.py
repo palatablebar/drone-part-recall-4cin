@@ -53,7 +53,14 @@ CREATE TABLE IF NOT EXISTS recall_audit_ledger (
     debiased_count INTEGER NOT NULL,
     conservation_ok INTEGER NOT NULL,
     payload_json TEXT NOT NULL,
-    recorded_at TEXT NOT NULL
+    recorded_at TEXT NOT NULL,
+    query_text TEXT NOT NULL DEFAULT '',
+    query_time TEXT NOT NULL DEFAULT '',
+    replay_mode TEXT NOT NULL DEFAULT 'live',
+    replay_of_policy_version INTEGER,
+    replay_of_audit_id TEXT,
+    historical_audit_id TEXT,
+    replayed_by TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS blocked_mod_tickets (
@@ -170,8 +177,29 @@ class DroneWalDatabase:
             conn = self._open_connection()
             try:
                 conn.executescript(SCHEMA_SQL)
+                self._migrate_audit_ledger_columns(conn)
             finally:
                 conn.close()
+
+    @staticmethod
+    def _migrate_audit_ledger_columns(conn: sqlite3.Connection) -> None:
+        """Add replay/revocation audit columns to pre-existing recall_audit_ledger tables."""
+        existing = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(recall_audit_ledger);").fetchall()
+        }
+        additions: tuple[tuple[str, str], ...] = (
+            ("query_text", "TEXT NOT NULL DEFAULT ''"),
+            ("query_time", "TEXT NOT NULL DEFAULT ''"),
+            ("replay_mode", "TEXT NOT NULL DEFAULT 'live'"),
+            ("replay_of_policy_version", "INTEGER"),
+            ("replay_of_audit_id", "TEXT"),
+            ("historical_audit_id", "TEXT"),
+            ("replayed_by", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for column, ddl in additions:
+            if column not in existing:
+                conn.execute(f"ALTER TABLE recall_audit_ledger ADD COLUMN {column} {ddl};")
 
     def journal_mode(self) -> str:
         with self._lock:

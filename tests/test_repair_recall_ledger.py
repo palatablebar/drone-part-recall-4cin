@@ -19,6 +19,7 @@ from drone_part_recall.pilot_click_debias.contracts import (
     DebiasedRecallResult,
 )
 from drone_part_recall.repair_recall_ledger import RepairRecallLedgerService
+from drone_part_recall.repair_recall_ledger.contracts import ReplayAuditContext
 
 
 def _build_consistent_inputs() -> tuple[FirmwareGateSnapshot, AirspaceBlockResult, DebiasedRecallResult]:
@@ -153,6 +154,78 @@ class TestRepairRecallLedger(unittest.TestCase):
         ids = {row["audit_id"] for row in recent}
         self.assertIn(rec1.audit_id, ids)
         self.assertIn(rec2.audit_id, ids)
+
+    def test_replay_audit_preserves_query_text_and_original_policy_attribution(self) -> None:
+        snap, block, debiased = _build_consistent_inputs()
+        original = self.svc.record_pipeline_audit("PILOT-01", block, debiased, snap)
+        replay_ctx = ReplayAuditContext(
+            replay_mode="replay_historical",
+            replay_of_policy_version=2,
+            replay_of_audit_id=original.audit_id,
+            historical_audit_id=original.audit_id,
+            replayed_by="auditor-7",
+            query_text="T50 离心喷头 维修 替换",
+            query_time="2026-06-15T06:30:00Z",
+        )
+        replay_record = self.svc.record_pipeline_audit(
+            "PILOT-01", block, debiased, snap, replay=replay_ctx
+        )
+        # Query text/time kept verbatim; replay attribution points back without overwriting.
+        self.assertEqual(replay_record.query_text, "T50 离心喷头 维修 替换")
+        self.assertEqual(replay_record.query_time, "2026-06-15T06:30:00Z")
+        self.assertEqual(replay_record.replay_mode, "replay_historical")
+        self.assertEqual(replay_record.replay_of_policy_version, 2)
+        self.assertEqual(replay_record.replay_of_audit_id, original.audit_id)
+        self.assertEqual(replay_record.replayed_by, "auditor-7")
+
+        # Original audit row is untouched by the replay.
+        fetched = self.svc.get_audit_record(original.audit_id)
+        self.assertEqual(fetched["recorded_at"], original.recorded_at)
+        self.assertEqual(fetched["replay_mode"], "live")
+
+    def test_repeated_replays_append_new_entries_and_never_overwrite_ownership(self) -> None:
+        snap, block, debiased = _build_consistent_inputs()
+        original = self.svc.record_pipeline_audit("PILOT-01", block, debiased, snap)
+
+        ids: list[str] = [original.audit_id]
+        for run in range(3):
+            ctx = ReplayAuditContext(
+                replay_mode="replay_current",
+                replay_of_policy_version=2,
+                replay_of_audit_id=original.audit_id,
+                historical_audit_id=original.audit_id,
+                replayed_by=f"auditor-{run}",
+                query_text="original query",
+                query_time="2026-06-15T06:30:00Z",
+            )
+            rec = self.svc.record_pipeline_audit("PILOT-01", block, debiased, snap, replay=ctx)
+            self.assertNotIn(rec.audit_id, ids, msg="replay must not reuse an existing audit_id")
+            ids.append(rec.audit_id)
+
+        self.assertEqual(len(set(ids)), 4)
+        rows = self.svc.list_recent_audits(limit=20)
+        query_rows = [r for r in rows if r["query_id"] == "Q-M7-001"]
+        self.assertEqual(len(query_rows), 4)
+        # Every replay was attributed to a distinct operator and preserved the original owner row.
+        original_row = self.svc.get_audit_record(original.audit_id)
+        self.assertEqual(original_row["replayed_by"], "")
+        self.assertEqual(original_row["replay_mode"], "live")
+
+    def test_find_latest_live_audit_ignores_replay_entries(self) -> None:
+        snap, block, debiased = _build_consistent_inputs()
+        original = self.svc.record_pipeline_audit("PILOT-01", block, debiased, snap)
+        ctx = ReplayAuditContext(
+            replay_mode="replay_historical",
+            replay_of_policy_version=2,
+            replayed_by="auditor",
+            query_text="original query",
+            query_time="2026-06-15T06:30:00Z",
+        )
+        self.svc.record_pipeline_audit("PILOT-01", block, debiased, snap, replay=ctx)
+        latest_live = self.svc.find_latest_live_audit("Q-M7-001", policy_version=2)
+        self.assertIsNotNone(latest_live)
+        self.assertEqual(latest_live["audit_id"], original.audit_id)
+        self.assertEqual(latest_live["replay_mode"], "live")
 
 
 if __name__ == "__main__":
